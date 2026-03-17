@@ -17,17 +17,19 @@ type VerifyStage = "idle" | "verifying" | "done";
 
 interface PriceOption {
   currency: string;
-  price: number;
-  label: string;
+  price:    number;
+  label:    string;
+  selected: boolean; // ← backend marks the IP-detected option as selected
 }
 
 interface VipPriceData {
-  baseCurrency: string;
-  basePrice: number;
-  description?: string;
-  exchangeRate?: number;
-  rateSource?: string;
-  options: PriceOption[];
+  baseCurrency:  string;
+  basePrice:     number;
+  userCurrency:  string;   // ← auto-detected from IP
+  userPrice:     number;   // ← converted price for this user
+  exchangeRate:  number;
+  description?:  string;
+  options:       PriceOption[];
 }
 
 interface Game {
@@ -132,6 +134,17 @@ const GAME_ODDS_FIELDS: { key: keyof Game; label: string }[] = [
   { key: "over35Odds",  label: "O3.5" },
   { key: "under25Odds", label: "U2.5" },
 ];
+
+// Currency symbol map
+const CURRENCY_SYMBOL: Record<string, string> = {
+  GHS: "₵",
+  NGN: "₦",
+  USD: "$",
+};
+
+function currencySymbol(currency: string): string {
+  return CURRENCY_SYMBOL[currency] ?? currency + " ";
+}
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
@@ -565,9 +578,8 @@ function SlipCard({ slip, onOpen, copiedId, onCopy }: {
 }
 
 // ─── PaymentRedirect ──────────────────────────────────────────────
-// Renders a full-screen overlay with a real <a href> that auto-clicks
-// itself via requestAnimationFrame. An <a> click is NEVER blocked by
-// any mobile browser — it is the only guaranteed navigation primitive.
+// Uses a real <a href> auto-click via requestAnimationFrame.
+// Never blocked by any mobile browser — guaranteed navigation.
 
 function PaymentRedirect({ url }: { url: string }) {
   const linkRef = useRef<HTMLAnchorElement>(null);
@@ -605,15 +617,19 @@ export default function VipPage() {
 
   const [vipStatus, setVipStatus]               = useState<any>(null);
   const [vipPrice, setVipPrice]                 = useState<VipPriceData | null>(null);
-  const [selectedCurrency, setSelectedCurrency] = useState<string>("GHS");
-  const [slips, setSlips]                       = useState<Slip[]>([]);
-  const [games, setGames]                       = useState<Game[]>([]);
-  const [loading, setLoading]                   = useState(true);
-  const [paying, setPaying]                     = useState(false);
-  const [paymentUrl, setPaymentUrl]             = useState<string | null>(null);
-  const [verifyStage, setVerifyStage]           = useState<VerifyStage>("idle");
-  const [selectedSlip, setSelectedSlip]         = useState<Slip | null>(null);
-  const [copiedId, setCopiedId]                 = useState<string | null>(null);
+
+  // selectedCurrency starts null — set automatically once backend responds
+  // with the IP-detected currency via the `selected: true` option or `userCurrency`
+  const [selectedCurrency, setSelectedCurrency] = useState<string | null>(null);
+
+  const [slips, setSlips]               = useState<Slip[]>([]);
+  const [games, setGames]               = useState<Game[]>([]);
+  const [loading, setLoading]           = useState(true);
+  const [paying, setPaying]             = useState(false);
+  const [paymentUrl, setPaymentUrl]     = useState<string | null>(null);
+  const [verifyStage, setVerifyStage]   = useState<VerifyStage>("idle");
+  const [selectedSlip, setSelectedSlip] = useState<Slip | null>(null);
+  const [copiedId, setCopiedId]         = useState<string | null>(null);
 
   useEffect(() => {
     if (!isAuthenticated) { navigate("/login"); return; }
@@ -648,13 +664,25 @@ export default function VipPage() {
     try {
       const [status, price] = await Promise.all([
         paymentApi.vipStatus().catch(() => null),
+        // No currency override on initial load — backend auto-detects from IP
         paymentApi.vipPrice().catch(() => null),
       ]);
+
       setVipStatus(status?.data);
 
       if (price?.data) {
-        setVipPrice(price.data as VipPriceData);
-        setSelectedCurrency(price.data.baseCurrency ?? "GHS");
+        const priceData = price.data as VipPriceData;
+        setVipPrice(priceData);
+
+        // Auto-select the currency the backend detected for this user's IP
+        // Backend marks it with `selected: true` in the options array
+        // Also available directly as `userCurrency`
+        const autoSelected =
+          priceData.options?.find((o) => o.selected)?.currency
+          ?? priceData.userCurrency
+          ?? "GHS";
+
+        setSelectedCurrency(autoSelected);
       }
 
       if (status?.data?.isVip) {
@@ -672,17 +700,33 @@ export default function VipPage() {
     }
   };
 
+  // ── handleCurrencyChange ──────────────────────────────────────
+  // Called when user manually switches currency in the UI.
+  // Re-fetches prices with the override so the backend recalculates
+  // exchange rate relative to the new target currency.
+  const handleCurrencyChange = async (currency: string) => {
+    setSelectedCurrency(currency);
+    try {
+      const res = await paymentApi.vipPrice(currency);
+      if (res?.data) setVipPrice(res.data as VipPriceData);
+    } catch {
+      // Keep existing price data if refetch fails — not critical
+    }
+  };
+
   // ── handleSubscribe ───────────────────────────────────────────
-  // Instead of imperatively calling window.location (blocked on mobile
-  // after async gaps), we store the URL in state and render
-  // <PaymentRedirect> which uses a real <a href> click — never blocked.
+  // Currency is auto-detected on the backend from IP.
+  // We only send the override if the user manually changed it.
+  // Uses <PaymentRedirect> (real <a> click) — never blocked on mobile.
   const handleSubscribe = async () => {
-    if (!selectedOption) {
+    if (!selectedCurrency) {
       toast.error("Please select a currency to continue.");
       return;
     }
     setPaying(true);
     try {
+      // Pass the selected currency as override so backend charges
+      // exactly what the user sees on screen
       const res = await paymentApi.initiate(selectedCurrency);
       const url = res?.data?.authorizationUrl;
       if (url) {
@@ -713,7 +757,7 @@ export default function VipPage() {
   const selectedOption = vipPrice?.options?.find((o) => o.currency === selectedCurrency);
   const isVip          = vipStatus?.isVip;
 
-  // ── Redirect overlay — shown as soon as we have the Paystack URL
+  // ── Redirect overlay ─────────────────────────────────────────
   if (paymentUrl) return <PaymentRedirect url={paymentUrl} />;
 
   if (verifyStage === "verifying") {
@@ -774,9 +818,14 @@ export default function VipPage() {
               Get exclusive predictions, premium betting slips, and expert analysis reserved for VIP members
             </p>
 
+            {/* Features list */}
             <div className="bg-card rounded-xl p-6 border border-primary/20 mb-6 text-left space-y-3">
-              {["VIP-only match predictions", "Premium betting slips with booking codes",
-                "Priority match analysis & insights", "Exclusive bookmaker codes", "Early access to top tips",
+              {[
+                "VIP-only match predictions",
+                "Premium betting slips with booking codes",
+                "Priority match analysis & insights",
+                "Exclusive bookmaker codes",
+                "Early access to top tips",
               ].map((f) => (
                 <div key={f} className="flex items-center gap-3">
                   <Check className="h-4 w-4 text-primary flex-shrink-0" />
@@ -785,15 +834,25 @@ export default function VipPage() {
               ))}
             </div>
 
+            {/* Currency selector — options come from backend, pre-selected by IP */}
             {vipPrice?.options && vipPrice.options.length > 0 && (
               <div className="mb-6 space-y-3">
-                <p className="text-sm font-semibold text-foreground">Choose your currency</p>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="flex items-center justify-between">
+                  <p className="text-sm font-semibold text-foreground">Choose your currency</p>
+                  {/* Show the auto-detected hint */}
+                  {vipPrice.userCurrency && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Auto-detected: {vipPrice.userCurrency}
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
                   {vipPrice.options.map((option) => (
                     <button
                       key={option.currency}
-                      onClick={() => setSelectedCurrency(option.currency)}
-                      className={`relative rounded-xl border-2 p-4 text-left transition-all duration-150 ${
+                      onClick={() => handleCurrencyChange(option.currency)}
+                      className={`relative rounded-xl border-2 p-3 text-left transition-all duration-150 ${
                         selectedCurrency === option.currency
                           ? "border-primary bg-primary/5"
                           : "border-border bg-card hover:border-primary/40"
@@ -804,32 +863,37 @@ export default function VipPage() {
                           <Check className="h-2.5 w-2.5 text-primary-foreground" />
                         </span>
                       )}
-                      <p className="text-xs font-bold text-muted-foreground uppercase tracking-widest mb-1">
+                      <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-1">
                         {option.currency}
                       </p>
-                      <p className="text-xl font-black text-foreground tabular-nums">
-                        {option.currency === "GHS" ? "₵" : "₦"}
-                        {option.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      <p className="text-lg font-black text-foreground tabular-nums leading-tight">
+                        {currencySymbol(option.currency)}
+                        {option.price.toLocaleString(undefined, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
                       </p>
-                      <p className="text-[10px] text-muted-foreground mt-0.5">/24 hours</p>
+                      <p className="text-[10px] text-muted-foreground mt-0.5">/24 hrs</p>
                     </button>
                   ))}
                 </div>
-                {vipPrice.exchangeRate && (
+
+                {/* Live exchange rate note */}
+                {vipPrice.exchangeRate && selectedCurrency && selectedCurrency !== vipPrice.baseCurrency && (
                   <p className="text-[11px] text-muted-foreground text-center">
-                    Live rate: 1 GHS = ₦{vipPrice.exchangeRate.toFixed(2)} NGN
+                    Live rate: 1 {vipPrice.baseCurrency} ={" "}
+                    {currencySymbol(selectedCurrency)}
+                    {vipPrice.exchangeRate.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 4,
+                    })}{" "}
+                    {selectedCurrency}
                   </p>
                 )}
               </div>
             )}
 
-            {(!vipPrice?.options || vipPrice.options.length === 0) && vipPrice && (
-              <p className="text-3xl font-display font-bold text-foreground mb-5">
-                {(vipPrice as any).currency} {(vipPrice as any).price?.toLocaleString()}
-                <span className="text-sm text-muted-foreground font-normal ml-1">/month</span>
-              </p>
-            )}
-
+            {/* Pay button */}
             <Button
               variant="gold"
               size="xl"
@@ -846,20 +910,23 @@ export default function VipPage() {
                 <>
                   Pay{" "}
                   {selectedOption
-                    ? `${selectedOption.currency === "GHS" ? "₵" : "₦"}${selectedOption.price.toLocaleString(
-                        undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+                    ? `${currencySymbol(selectedOption.currency)}${selectedOption.price.toLocaleString(
+                        undefined,
+                        { minimumFractionDigits: 2, maximumFractionDigits: 2 }
                       )} ${selectedOption.currency}`
                     : ""}
                   <ArrowRight className="h-5 w-5 ml-1" />
                 </>
               )}
             </Button>
+
             <p className="text-xs text-muted-foreground text-center mt-3">
               Secured by Paystack · You will be redirected to complete payment
             </p>
           </div>
 
         ) : (
+          // ── VIP Member View ─────────────────────────────────────
           <div className="space-y-6">
             <div className="bg-gradient-to-r from-amber-500/10 via-card to-card rounded-2xl p-5 border border-amber-400/20 flex items-center justify-between">
               <div className="flex items-center gap-3">
